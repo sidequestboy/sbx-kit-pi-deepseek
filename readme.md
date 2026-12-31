@@ -8,7 +8,7 @@ The official docker sbx kit for Pi only supports anthropic's models. This modifi
 
 ```bash
 mkdir -p ~/sbx-kits && cd ~/sbx-kits
-git clone https://github.com/sidequestboy/sbx-pi-kit-deepseek ~/sbx-kits/pi-deepseek
+git clone https://github.com/sidequestboy/sbx-kit-pi-deepseek ~/sbx-kits/pi-deepseek
 ```
 
 2. Get and set the deepseek API key
