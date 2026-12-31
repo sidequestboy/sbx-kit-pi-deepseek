@@ -1,0 +1,161 @@
+# syntax=docker/sandbox-kit:3
+#
+# Pi (DeepSeek) — a v3 workload kit.
+#
+# The base image (docker.io/sbx/pi) ships pi configured for Anthropic and
+# embeds a kit descriptor that grants Anthropic network access and an Anthropic
+# credential. The companion dockerfile deletes that descriptor, so this
+# workload only carries DeepSeek.
+#
+# pi itself already has a built-in `deepseek` provider (auth via
+# DEEPSEEK_API_KEY) and ships deepseek-v4-pro in its model catalog, so the kit
+# only has to inject the key and point pi's default at DeepSeek.
+schemaVersion: "3"
+kind: workload
+displayName: Pi (DeepSeek)
+description: Pi coding agent configured for DeepSeek
+licenses: [MIT]
+
+args:
+  model:
+    default: deepseek-v4-pro
+    pattern: '^[A-Za-z0-9._/:-]*$'
+    description: DeepSeek model id (e.g. deepseek-v4-pro or deepseek-flash)
+    env: PI_KIT_MODEL
+  thinkingLevel:
+    default: ""
+    enum: ["", "off", minimal, low, medium, high, xhigh, max]
+    description: Thinking level (settings.json `defaultThinkingLevel`); empty keeps pi's default
+    env: PI_KIT_THINKING_LEVEL
+
+# Version of the pi release the base image carries (docker.io/sbx/pi:latest).
+version: "1.12.0"
+provides: ["pi@1.12.0"]
+
+capabilities:
+  - type: com.docker.sandbox/sbx@1
+
+  - type: com.docker.sandbox/resources@1
+    config:
+      cpu: 10
+      memory: 8g
+
+  # Egress: DeepSeek API, pi's catalog host, pi's runtime npm installs, and
+  # the apt mirrors the base image uses. Everything else is denied.
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          # The credential's inject domain must match this list exactly,
+          # so keep the bare host in addition to the wildcard.
+          - api.deepseek.com:443
+          - "*.deepseek.com:443"
+          - pi.dev:443
+          - registry.npmjs.org:443
+          - deb.debian.org:80
+          - dhi.io:80
+
+  # DeepSeek API access via a custom secret. Store the key with:
+  #   sbx secret set-custom --host api.deepseek.com \
+  #     --env DEEPSEEK_API_KEY --value-stdin
+  # The --env flag makes the sandbox proxy inject DEEPSEEK_API_KEY (holding
+  # only a placeholder) and swap in the real key on requests to
+  # api.deepseek.com. The key never enters the container. No `service:`
+  # credential is used because deepseek is not one of sbx's built-in services.
+  #
+  # (pi reads DEEPSEEK_API_KEY natively, so no kit env declaration is needed.)
+
+  # Session control surface: drive pi without a human at the terminal.
+  - type: com.docker.sandbox/agent-sessions@1
+    description: Drive pi sessions programmatically
+    config:
+      prompt: ["-p", "--", "{{.Prompt}}"]
+      continue: ["--continue"]
+      resume: ["--session", "{{.SessionID}}"]
+      list: [/opt/pi-sessions/list-sessions.sh]
+
+  # Interactive twin: pi's TUI verbs for a human at the terminal.
+  - type: com.docker.sandbox/agent-interactive-sessions@1
+    optional: true
+    description: Open pi's terminal UI on a chosen session
+    config:
+      prompt: ["--", "{{.Prompt}}"]
+      continue: ["--continue"]
+      resume: ["--session", "{{.SessionID}}"]
+      sessionPicker: ["--resume"]
+
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - command: mkdir -p /home/agent/.pi/agent && chown agent:agent /home/agent/.pi /home/agent/.pi/agent
+          user: "0"
+          description: Ensure ~/.pi is agent-owned before seeding
+        # Seed settings.json; rewritten on every (re)create so a changed
+        # kit arg is picked up. defaultProjectTrust is load-bearing: pi's
+        # default is "ask", which deadlocks a non-interactive session.
+        - command: |
+            set -e
+            model='${{ kit.args.model }}'
+            thinking='${{ kit.args.thinkingLevel }}'
+            THINKING=''
+            [ -z "$thinking" ] || THINKING="  \"defaultThinkingLevel\": \"$thinking\",
+            "
+            mkdir -p /home/agent/.pi/agent
+            printf '%s' "{
+              \"\$schema\": \"https://pi.dev/schemas/settings.schema.json\",
+              \"defaultProvider\": \"deepseek\",
+              \"defaultModel\": \"$model\",
+            ${THINKING}  \"defaultProjectTrust\": \"always\"
+            }
+            " > /home/agent/.pi/agent/settings.json
+          user: agent
+          description: Seed pi settings.json (DeepSeek provider, project trust, thinking level)
+        - command: 'if [ -n "${HTTP_PROXY:-}" ]; then npm config set proxy="$HTTP_PROXY" https-proxy="${HTTPS_PROXY:-$HTTP_PROXY}"; fi'
+          user: agent
+          env: [HTTP_PROXY, HTTPS_PROXY]
+          description: Point npm at the sandbox proxy for pi's runtime package installs
+      startup:
+        - command: [sh, -c, "command -v apt-get > /dev/null 2>&1 && (apt-get update -qq -y > /dev/null 2>&1 || true)"]
+          user: "0"
+          background: true
+          description: Update apt package cache in background
+
+  - type: com.docker.sandbox/agent-skills@1
+    optional: true
+    config:
+      path: /home/agent/.agents/skills
+
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &agent-context
+      filename: AGENTS.md
+      directory: /home/agent/.pi/agent
+      content: |
+        ## Pi (DeepSeek)
+
+        pi is installed at `/usr/local/share/npm-global/bin/pi`, which is on `PATH`; the image entrypoint starts it. Run
+        `pi` for the interactive TUI, or `pi -p "<prompt>"` for a one-shot run. `pi --continue` resumes the most recent
+        session for this directory and `pi --resume` opens the session selector.
+
+        pi does not ask for approval before tool calls. The one prompt it would raise — project trust — is pre-answered
+        in `~/.pi/agent/settings.json` (`defaultProjectTrust: "always"`). The container is the sandbox, and a prompt
+        nobody can answer would deadlock a non-interactive session.
+
+        Authentication is proxy-mediated. `DEEPSEEK_API_KEY` in this container is a sentinel, not a key; the sandbox
+        proxy substitutes the real credential bound on the host on requests to `api.deepseek.com`. There is no real
+        credential in this container. Do not run `pi auth login` — it would try to complete a browser flow against a
+        host the sandbox does not allow, and write a real token over that state. Never print or reconfigure the sentinel.
+
+        Skills are read from `~/.agents/skills`, where the host's shared skills store mounts. `pi install npm:<pkg>` and
+        `pi update` reach `registry.npmjs.org`, which is allowed; a package that pulls from anywhere else is refused by
+        the sandbox's network policy. The `find` tool uses the `fd` binary this image carries, and `grep` uses `rg`.
+
+        ## Installing packages
+
+        The image ships a small toolset: shell and CLI tools, git, gh, Docker, and Node with npm. Install anything
+        else with `sudo apt-get update && sudo apt-get install -y <package>`; `sudo` needs no password. Debian trixie
+        (`deb.debian.org`) and Docker Hardened Images (`dhi.io`) are configured and reachable through the sandbox proxy.
+
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *agent-context
